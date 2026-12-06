@@ -140,6 +140,8 @@ void run_fused_norm_rope_attn_rope_cast_prefill_small(const Params& params);
 void run_fused_norm_rope_attn_rope_cast_prefill_h64_k128(const Params& params);
 void run_fused_norm_rope_attn_rope_cast_prefill_h64_k640(const Params& params);
 void run_fused_norm_rope_attn_rope_cast_prefill_h64_k640_large(const Params& params);
+void run_fused_norm_rope_attn_rope_cast_prefill_h64_k512_small(const Params& params);
+void run_fused_norm_rope_attn_rope_cast_prefill_h64_k1024_small(const Params& params);
 void run_fused_norm_rope_attn_rope_cast_prefill_h64_k640_small(const Params& params);
 
 struct SplitKVParams {

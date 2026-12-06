@@ -36,6 +36,8 @@ def get_sources():
         "csrc/ppu/prefill/sparse/instantiations/fused_v41_h64_k640_short_bf16.cu",
         "csrc/ppu/prefill/sparse/instantiations/fused_v41_h64_k640_persistent_bf16.cu",
         "csrc/ppu/prefill/sparse/instantiations/fused_v41_h64_k640_large_bf16.cu",
+        "csrc/ppu/prefill/sparse/instantiations/fused_v41_h64_k512_small_bf16.cu",
+        "csrc/ppu/prefill/sparse/instantiations/fused_v41_h64_k1024_small_bf16.cu",
         "csrc/ppu/prefill/sparse/instantiations/fused_v41_h64_k640_small_bf16.cu",
         "csrc/ppu/decode/sparse/instantiations/hdim576_bf16.cu",
         "csrc/ppu/decode/sparse/instantiations/hdim512_bf16.cu",

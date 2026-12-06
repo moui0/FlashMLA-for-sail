@@ -271,7 +271,9 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
 
     const int topk_length = [&] {
         if constexpr (kFixedHeads == 64) {
-            static_assert(Kernel_traits::kPairedTopK == 640 || kResidentK128);
+            static_assert(Kernel_traits::kPairedTopK == 640 || kResidentK128 ||
+                          (kSplitPvHeads && (Kernel_traits::kPairedTopK == 512 ||
+                                             Kernel_traits::kPairedTopK == 1024)));
             return Kernel_traits::kPairedTopK;
         } else if constexpr (kFusedSmallPrefill) {
             return params.topk_length ? __ldg(params.topk_length + s_q_idx) : params.topk;
@@ -1572,13 +1574,13 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
             __ppu_wait_tsmcnt(0);
         }
 #endif
-        constexpr bool kClassifyK640Row = kSplitPvHeads
-            && kNarrowSlotOffsets && kTiles == 10;
+        constexpr bool kClassifyFullRow = kSplitPvHeads && kNarrowSlotOffsets;
         const bool row_needs_panel_masks = [&] {
-            if constexpr (kClassifyK640Row) {
+            if constexpr (kClassifyFullRow) {
                 // Published by the prologue CTA barrier. Use one vote rather
                 // than reloading full-panel masks for each pair on fully live rows.
-                constexpr int kMaskWords = 640 / 32;
+                constexpr int kMaskWords = Kernel_traits::kPairedTopK / 32;
+                static_assert(kMaskWords > 0 && kMaskWords <= 32);
                 const int word = min(lane_idx, kMaskWords - 1);
                 return !__all_sync(0xffffffffu, paired_masks[word] == 0xffffffffu);
             } else {
