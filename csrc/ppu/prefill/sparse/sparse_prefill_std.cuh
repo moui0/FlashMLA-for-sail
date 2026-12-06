@@ -1663,6 +1663,31 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
                     :: "r"(address), "f"(sum), "f"(speculative_max_log2) : "memory");
             }
         };
+#if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150 && ACOMPUTE_VERSION >= 10500
+        constexpr bool kPrefetchK1024C = kSplitPvHeads && kNarrowSlotOffsets && kTiles == 16;
+#else
+        constexpr bool kPrefetchK1024C = false;
+#endif
+        cute::array<SlotOffset, 4> c_plane0, c_plane1;
+        auto prefetch_c_slots = [&](int next_c) {
+#if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150 && ACOMPUTE_VERSION >= 10500
+            if constexpr (kPrefetchK1024C) {
+                static_assert(kThreads == 256 && kBlockN == 64 && std::is_same_v<SlotOffset, int32_t>);
+                // These are the same two rows per half-warp and plane as
+                // read_warp_panel_slots. The offset table is read-only here.
+                const int row = 2 * warp_idx + (lane_idx >> 4);
+                const uint32_t address = cute::cast_smem_ptr_to_uint(paired_slot_offsets + next_c * kBlockN + row);
+                asm volatile("ld.shared.s32 %0, [%4];\n"
+                             "ld.shared.s32 %1, [%4+128];\n"
+                             "ld.shared.s32 %2, [%4+64];\n"
+                             "ld.shared.s32 %3, [%4+192];"
+                    : "=&r"(c_plane0[0]), "=&r"(c_plane0[1]), "=&r"(c_plane1[0]), "=&r"(c_plane1[1])
+                    : "r"(address) : "memory");
+            }
+#endif
+        };
+        if constexpr (kPrefetchK1024C) prefetch_c_slots(2);
+
         #pragma unroll 1
         for (int tile = 0; tile < paired_tiles; tile += 2) {
             auto s_a = make_tensor<float>(Shape<_4, _2>{});
@@ -1679,10 +1704,18 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
                 qk_panel(s_a, qk_owns_heads ? bank_a : bank_b,
                     qk_owns_heads ? exchange_a : exchange_b, _0{}, _1{},
                     [&] {
-                        if (has_next_pair) issue_warp_panel_plane(bank_c, tile + 2, _0{}, 0, false);
+                        if (!has_next_pair) return;
+                        if constexpr (kPrefetchK1024C)
+                            issue_warp_panel_plane_from_slots(bank_c, tile + 2, _0{}, 0, c_plane0, false);
+                        else
+                            issue_warp_panel_plane(bank_c, tile + 2, _0{}, 0, false);
                     },
                     [&] {
-                        if (has_next_pair) issue_warp_panel_plane(bank_c, tile + 2, _0{}, 1);
+                        if (!has_next_pair) return;
+                        if constexpr (kPrefetchK1024C)
+                            issue_warp_panel_plane_from_slots(bank_c, tile + 2, _0{}, 1, c_plane1);
+                        else
+                            issue_warp_panel_plane(bank_c, tile + 2, _0{}, 1);
                     }, [] {});
             } else {
                 if constexpr (kQkPvRoles) {
@@ -1928,7 +1961,16 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
             }
 #endif
 
+            constexpr bool kOverlapNextB = kSplitPvHeads && Kernel_traits::kPairedTopK == 1024;
             cute::array<SlotOffset, 4> next_b_slots;
+            auto retire_pv_a_bank = [] {
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150 && ACOMPUTE_VERSION >= 10500
+                __ppu_wait_tsmcnt(0);
+                __ppu_barrier_sync(14, SparsePrefillLaunchShape<Kernel_traits>::kThreads, 0u);
+#else
+                __syncthreads();
+#endif
+            };
             auto overlap_tail = [&](auto phase) {
                 if constexpr (kResidentK128) {
                     if constexpr (decltype(phase)::value == 0) {
@@ -1948,19 +1990,23 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
                         // H16's C and next B fill distinct banks. The
                         // next QK entry drains both after PV(B).
                         if constexpr (!kStageRawSlots && !kSplitPvHeads) wait_panel();
+                        if constexpr (kOverlapNextB) {
+                            // The single H16 repeat has issued all PV(A) V
+                            // reads. Its last four MMAs use the retired bank's
+                            // register fragments while the first B plane fills it.
+                            retire_pv_a_bank();
+                            issue_warp_panel_plane_from_slots(
+                                bank_a, tile + 3, _0{}, head_group, next_b_slots, false);
+                        }
                     } else {
                         // Let the first M16 repeat run while the next A copy is in flight.
                         if constexpr (kStageRawSlots) wait_panel();
-                        // Every warp has issued its last reads of the old A bank.
-                        // Drain those reads before giving the bank to next B.
-#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150 && ACOMPUTE_VERSION >= 10500
-                        __ppu_wait_tsmcnt(0);
-                        __ppu_barrier_sync(14, SparsePrefillLaunchShape<Kernel_traits>::kThreads, 0u);
-#else
-                        __syncthreads();
-#endif
-                        issue_warp_panel_plane_from_slots(
-                            bank_a, tile + 3, _0{}, head_group, next_b_slots, !kSplitPvHeads);
+                        if constexpr (!kOverlapNextB) {
+                            // Publish the old A bank after all V reads complete.
+                            retire_pv_a_bank();
+                            issue_warp_panel_plane_from_slots(
+                                bank_a, tile + 3, _0{}, head_group, next_b_slots, !kSplitPvHeads);
+                        }
                         if constexpr (!kResidentHeadGroups)
                             issue_warp_panel_plane(bank_a, tile + 3, _0{}, 1);
                     }
@@ -1989,10 +2035,23 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
             }
 
             auto v_b = bank_b == 0 ? tOsVt : (bank_b == 1 ? tOsVt_double : tOsVt_third);
+            auto pv_b_tail = [&] {
+                if constexpr (kPrefetchK1024C) {
+                    return [&](auto phase) {
+                        if constexpr (decltype(phase)::value == 0) {
+                            // K3 still has PV(B) arithmetic after this prefetch.
+                            // The next pair reads these offsets for its own C.
+                            if (tile + 4 < paired_tiles) prefetch_c_slots(tile + 4);
+                        }
+                    };
+                } else {
+                    return nullptr;
+                }
+            }();
             flash::gemm_pv_rescale_m32<false, false, false, kGuardedPv>(
                 acc_o, tOrP, tOrVt, tOsP_pair, v_b, tiled_mma_o,
                 smem_tiled_copy_P, smem_tiled_copy_V, smem_thr_copy_P, smem_thr_copy_V,
-                smem_row_scale, sP_pair, pv_bank_units(bank_b), warp_idx, nullptr, true, false, true,
+                smem_row_scale, sP_pair, pv_bank_units(bank_b), warp_idx, pv_b_tail, true, false, true,
                 pv_head_repeat);
             }
             const int retired_a = bank_a;
