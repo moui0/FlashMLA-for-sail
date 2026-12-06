@@ -859,6 +859,19 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
             }
             if (staged_q_inputs) {
                 auto* rope = reinterpret_cast<float*>(smem_ + Kernel_traits::kStagedRoPEOffset);
+                cute::array<int32_t, 4> first_a{};
+                if constexpr (kSplitPvHeads) {
+                    // Start the initial A index loads before issuing Q, RoPE
+                    // and the bulk index copy. A keeps its own copy group.
+                    const int half_warp_row = 2 * warp_idx + lane_idx / 16;
+                    const int32_t* slots = indices + half_warp_row;
+                    asm volatile("ld.global.nc.s32 %0, [%4];\n\t"
+                                 "ld.global.nc.s32 %1, [%4+128];\n\t"
+                                 "ld.global.nc.s32 %2, [%4+64];\n\t"
+                                 "ld.global.nc.s32 %3, [%4+192];"
+                        : "=&r"(first_a[0]), "=&r"(first_a[1]), "=&r"(first_a[2]), "=&r"(first_a[3])
+                        : "l"(slots) : "memory");
+                }
                 if constexpr (kNarrowSlotOffsets) {
                     constexpr int kHeads = 64;
                     constexpr int kQCubeWidth = 64;
@@ -913,8 +926,11 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
                     const auto limit = static_cast<uint32_t>(params.s_kv);
                     for_each(make_seq<2>{}, [&](auto group) {
                         constexpr unsigned kFirst = decltype(group)::value * kRowsPerBand;
-                        const int32_t a = __ldg(indices + row + kFirst);
-                        const int32_t b = __ldg(indices + row + kFirst + 2 * kRowsPerBand);
+                        constexpr int kGroup = decltype(group)::value;
+                        const int32_t a = kSplitPvHeads ? first_a[2 * kGroup]
+                            : __ldg(indices + row + kFirst);
+                        const int32_t b = kSplitPvHeads ? first_a[2 * kGroup + 1]
+                            : __ldg(indices + row + kFirst + 2 * kRowsPerBand);
                         const bool live_a = static_cast<uint32_t>(a) < limit;
                         const bool live_b = static_cast<uint32_t>(b) < limit;
                         const int32_t a_offset = (live_a ? a : 0) * params.stride_kv_s_kv;
@@ -1343,18 +1359,42 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
                 for_each(make_seq<kRingFragments>{}, load_ring_fragment);
                 __ppu_sched_bound();
                 before_first_mma();
-                for_each(make_seq<2 * kSteps>{}, [&](auto index) {
+                auto mma_ring_fragment = [&](auto index) {
                     constexpr int fragment = decltype(index)::value;
-                    constexpr int refill = fragment + kRingFragments;
                     auto panel = Int<fragment % 2>{};
                     auto score_tile = scores(_, _0{}, panel);
                     auto q = tSrQ(_, _0{}, Int<fragment / 2>{});
                     auto k = tSrK(_, panel, Int<(fragment % kRingFragments) / 2>{});
                     cute::gemm(tiled_mma_s, q, k, score_tile);
+                };
+                constexpr int kMainFragments = 2 * kSteps - (kSplitPvHeads ? 3 : 0);
+                for_each(make_seq<kMainFragments>{}, [&](auto index) {
+                    constexpr int fragment = decltype(index)::value;
+                    constexpr int refill = fragment + kRingFragments;
+                    mma_ring_fragment(index);
                     if constexpr (fragment == 1) after_first_mma();
                     // Each refill reuses the slot of its last MMA consumer.
                     if constexpr (refill < 2 * kSteps) load_ring_fragment(Int<refill>{});
                 });
+                if constexpr (kSplitPvHeads) {
+                    auto finish_panel = [&](auto row) {
+                        constexpr int kRow = decltype(row)::value;
+                        // Both N fragments are resident. N0's exchange runs
+                        // while the last two independent N1 MMAs complete.
+                        mma_ring_fragment(Int<2 * kSteps - 2>{});
+                        sparse_pair_publish_rows<kRow, 0>(scores, owned_scores, exchange + tidx);
+                        __ppu_sched_bound();
+                        mma_ring_fragment(Int<2 * kSteps - 3>{});
+                        mma_ring_fragment(Int<2 * kSteps - 1>{});
+                        sparse_pair_publish_rows<kRow, 1>(scores, owned_scores, exchange + kThreads + tidx);
+                    };
+                    if (warp_idx < kNWarps0) {
+                        finish_panel(_0{});
+                    } else {
+                        finish_panel(_2{});
+                    }
+                    return;
+                }
             } else
 #else
             auto src = bank == 0 ? tSsK : (bank == 1 ? tSsK_double : tSsK_third);
@@ -1532,6 +1572,19 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
             __ppu_wait_tsmcnt(0);
         }
 #endif
+        constexpr bool kClassifyK640Row = kSplitPvHeads
+            && kNarrowSlotOffsets && kTiles == 10;
+        const bool row_needs_panel_masks = [&] {
+            if constexpr (kClassifyK640Row) {
+                // Published by the prologue CTA barrier. Use one vote rather
+                // than reloading full-panel masks for each pair on fully live rows.
+                constexpr int kMaskWords = 640 / 32;
+                const int word = min(lane_idx, kMaskWords - 1);
+                return !__all_sync(0xffffffffu, paired_masks[word] == 0xffffffffu);
+            } else {
+                return true;
+            }
+        }();
         using PairedSoftmax = flash::M32PairedSoftmax<kGuardedPv>;
         PairedSoftmax paired_softmax;
         auto prefetch_k128_q = [&] {
@@ -1624,7 +1677,7 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
                 qk_panel(s_a, qk_owns_heads ? bank_a : bank_b,
                     qk_owns_heads ? exchange_a : exchange_b, _0{}, _1{},
                     [&] {
-                        if (has_next_pair) issue_warp_panel_plane(bank_c, tile + 2, _0{}, 0);
+                        if (has_next_pair) issue_warp_panel_plane(bank_c, tile + 2, _0{}, 0, false);
                     },
                     [&] {
                         if (has_next_pair) issue_warp_panel_plane(bank_c, tile + 2, _0{}, 1);
@@ -1742,12 +1795,13 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
             if (qk_owns_heads) {
 #if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150 && ACOMPUTE_VERSION >= 10500
                 if constexpr (kNarrowSlotOffsets) {
-                    // Both panels are ready. Check their masks together before softmax.
-                    const uint32_t mask_a = load_panel_mask(tile);
-                    const uint32_t mask_b = load_panel_mask(tile + 1);
-                    if ((mask_a & mask_b) != 0xffffffffu) {
-                        apply_panel_mask(s_a, mask_a);
-                        apply_panel_mask(s_b, mask_b);
+                    if (row_needs_panel_masks) {
+                        const uint32_t mask_a = load_panel_mask(tile);
+                        const uint32_t mask_b = load_panel_mask(tile + 1);
+                        if ((mask_a & mask_b) != 0xffffffffu) {
+                            apply_panel_mask(s_a, mask_a);
+                            apply_panel_mask(s_b, mask_b);
+                        }
                     }
                 }
 #endif
@@ -1854,7 +1908,7 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
                                                 sP, _0{}, pv_head_repeat);
                 __ppu_sched_bound();
                 const bool group_rebase = __builtin_ppu_to_uniform_b32(flags_low | flags_high) != 0;
-                if (group_rebase) {
+                if (kSplitPvHeads ? __builtin_expect(group_rebase, false) : group_rebase) {
                     // Retire every warp's speculative P reads before any
                     // thread can overwrite the group-shared P tiles.
                     __ppu_wait_tsmcnt(0);
@@ -1889,7 +1943,9 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
                         // Slots are read-only. Fetch the first plane while the
                         // current A bank is still in use and next A is in flight.
                         next_b_slots = read_warp_panel_slots(tile + 3, _0{}, head_group);
-                        if constexpr (!kStageRawSlots) wait_panel();
+                        // H16's C and next B fill distinct banks. The
+                        // next QK entry drains both after PV(B).
+                        if constexpr (!kStageRawSlots && !kSplitPvHeads) wait_panel();
                     } else {
                         // Let the first M16 repeat run while the next A copy is in flight.
                         if constexpr (kStageRawSlots) wait_panel();
@@ -1901,7 +1957,8 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
 #else
                         __syncthreads();
 #endif
-                        issue_warp_panel_plane_from_slots(bank_a, tile + 3, _0{}, head_group, next_b_slots);
+                        issue_warp_panel_plane_from_slots(
+                            bank_a, tile + 3, _0{}, head_group, next_b_slots, !kSplitPvHeads);
                         if constexpr (!kResidentHeadGroups)
                             issue_warp_panel_plane(bank_a, tile + 3, _0{}, 1);
                     }

@@ -421,6 +421,7 @@ struct FusedSmallPrefillCore : Base {
         const int lane = tidx % 32;
         const int row_in_group = lane / 4;
         float norm[kGroups]{};
+        constexpr bool kH16SingleOutput = InlineRowNorm && kSplitPvHeads;
         bool all_rows_live;
         if constexpr (InlineRowNorm && kSplitPvHeads) {
             static_assert(kGroups == 2 && KT::kFinalOScaleOffset % alignof(float4) == 0);
@@ -428,9 +429,6 @@ struct FusedSmallPrefillCore : Base {
             const uint32_t address = cute::cast_smem_ptr_to_uint(packets + 4 * row_in_group + 2 * pv_head_repeat);
             asm volatile("ld.shared.v2.f32 {%0, %1}, [%2];"
                 : "=f"(norm[0]), "=f"(norm[1]) : "r"(address) : "memory");
-            const bool quad_live = __float_as_uint(norm[0]) != 0xbf800000u
-                && __float_as_uint(norm[1]) != 0xbf800000u;
-            all_rows_live = __all_sync(0xffffffffu, quad_live);
         } else if constexpr (InlineRowNorm) {
             static_assert(kGroups == 4 && KT::kFinalOScaleOffset % alignof(float4) == 0);
             const auto* packets = reinterpret_cast<const float4*>(smem + KT::kFinalOScaleOffset);
@@ -487,21 +485,28 @@ struct FusedSmallPrefillCore : Base {
                 float amax_low0 = 1e-4f, amax_low1 = 0.0f;
                 float amax_high0 = 0.0f, amax_high1 = 0.0f;
                 for_each(make_seq<4>{}, [&](auto n) {
-                    float2 low = live ? float2{acc_o(i, m, n), acc_o(i + 1, m, n)}
-                                      : float2{0.0f, 0.0f};
-                    float2 high = live ? float2{acc_o(i + 4, m, n), acc_o(i + 5, m, n)}
-                                       : float2{0.0f, 0.0f};
+                    const bool compute = kH16SingleOutput || live;
+                    float2 low = compute ? float2{acc_o(i, m, n), acc_o(i + 1, m, n)}
+                                         : float2{0.0f, 0.0f};
+                    float2 high = compute ? float2{acc_o(i + 4, m, n), acc_o(i + 5, m, n)}
+                                          : float2{0.0f, 0.0f};
                     if constexpr (InlineRowNorm || kSplitPvHeads) {
-                        if (live) {
+                        if (compute) {
                             low = {__fmul_rn(low.x, norm[g]), __fmul_rn(low.y, norm[g])};
                             high = {__fmul_rn(high.x, norm[g]), __fmul_rn(high.y, norm[g])};
                         }
                     }
                     if constexpr (decltype(n)::value == 3) {
-                        if (has_rope && live) {
+                        if (has_rope && compute) {
                             low = small_prefill::apply_rope(low, cos_pair.x, neg_sin_pair.x);
                             high = small_prefill::apply_rope(high, cos_pair.y, neg_sin_pair.y);
                         }
+                    }
+                    if constexpr (kH16SingleOutput) {
+                        // A masked accumulator may be NaN. Select positive zero
+                        // before either the scale reduction or FP8 conversion.
+                        low = live ? low : float2{0.0f, 0.0f};
+                        high = live ? high : float2{0.0f, 0.0f};
                     }
                     acc_o(i, m, n) = low.x;
                     acc_o(i + 1, m, n) = low.y;
@@ -521,7 +526,9 @@ struct FusedSmallPrefillCore : Base {
                 }
             });
         };
-        if (all_rows_live) {
+        if constexpr (kH16SingleOutput) {
+            prepare_output(_0{});
+        } else if (all_rows_live) {
             prepare_output(_1{});
         } else {
             prepare_output(_0{});
