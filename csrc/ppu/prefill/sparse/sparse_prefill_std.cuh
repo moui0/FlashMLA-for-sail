@@ -211,7 +211,7 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
 
     constexpr bool kEarlyFirstB = kResidentHeadGroups && kGuardedPv;
     constexpr bool kStageRawSlots = [] {
-        if constexpr (kEarlyFirstB && !kSingleQuery) return Kernel_traits::kStageRawSlots;
+        if constexpr (kEarlyFirstB) return Kernel_traits::kStageRawSlots;
         else return false;
     }();
     static_assert(!kSplitPvHeads || (!kResidentHeadGroups && kBlockM == 32));
@@ -272,6 +272,7 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
     const int topk_length = [&] {
         if constexpr (kFixedHeads == 64) {
             static_assert(Kernel_traits::kPairedTopK == 640 || kResidentK128 ||
+                          (kResidentHeadGroups && Kernel_traits::kPairedTopK == 1024) ||
                           (kSplitPvHeads && (Kernel_traits::kPairedTopK == 512 ||
                                              Kernel_traits::kPairedTopK == 1024)));
             return Kernel_traits::kPairedTopK;
@@ -651,9 +652,9 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
             auto* rope = reinterpret_cast<float*>(head_scratch + Kernel_traits::kStagedRoPEOffset);
             const int thread = int(threadIdx.x);
             constexpr int kTailSlots = Kernel_traits::kPairedTopK - RoleBarriers::kThreads;
+            constexpr bool kReadSmallTailFirst = kSingleQuery && kTailSlots == 128;
             int tail_token = -1;
-            if constexpr (kSingleQuery) {
-                static_assert(kTailSlots == 128);
+            if constexpr (kReadSmallTailFirst) {
                 // The four tail warps issue their index read before the first
                 // query and KV copies. Its result is consumed at slot publish.
                 const int* tail_index = indices + RoleBarriers::kThreads + (thread & (kTailSlots - 1));
@@ -713,7 +714,7 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
             auto cache_slot = [&](int slot, int token) {
                 const bool valid = uint32_t(token) < uint32_t(params.s_kv);
                 const uint32_t mask = __ballot_sync(0xffffffffu, valid);
-                if constexpr (kSingleQuery) {
+                if constexpr (kReadSmallTailFirst) {
                     static_assert(kNarrowSlotOffsets && Kernel_traits::kPairedTopK == 640);
                     // Invalid tokens are multiplied modulo 2^32, then replaced
                     // with the same INT32_MIN sentinel without lane divergence.
@@ -740,7 +741,7 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
                     else return __ldg(indices + slot);
                 };
                 cache_slot(thread, read_slot(thread));
-                if constexpr (kSingleQuery) {
+                if constexpr (kReadSmallTailFirst) {
                     if (thread < kTailSlots)
                         cache_slot(thread + RoleBarriers::kThreads, tail_token);
                 } else {
@@ -1646,7 +1647,7 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
             2 * Kernel_traits::kSmemPSize + 5 * kBlockM * sizeof(float) + 16);
         auto* const min_scores = reinterpret_cast<float*>(p_guard_flags + 16);
         float speculative_max_log2 = -0x1.fffffep+127f;
-        constexpr bool kFinalLaneStats = kEarlyFirstB && kSingleQuery;
+        constexpr bool kFinalLaneStats = kEarlyFirstB && kSingleQuery && kTiles == 10;
         float2* final_peer_partials = nullptr;
         if constexpr (kFinalLaneStats) {
             static_assert(kTiles == 10 && kBlockM == 32 && std::is_same_v<SlotOffset, int32_t>);
@@ -1668,6 +1669,7 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
 #else
         constexpr bool kPrefetchK1024C = false;
 #endif
+        constexpr bool kPrefetchResidentC = kStageRawSlots && kTiles == 16;
         cute::array<SlotOffset, 4> c_plane0, c_plane1;
         auto prefetch_c_slots = [&](int next_c) {
 #if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150 && ACOMPUTE_VERSION >= 10500
@@ -1683,10 +1685,17 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
                              "ld.shared.s32 %3, [%4+192];"
                     : "=&r"(c_plane0[0]), "=&r"(c_plane0[1]), "=&r"(c_plane1[0]), "=&r"(c_plane1[1])
                     : "r"(address) : "memory");
+            } else if constexpr (kPrefetchResidentC) {
+                static_assert(kTiles == 16 && kNarrowSlotOffsets && std::is_same_v<SlotOffset, int32_t>);
+                const int row = 2 * warp_idx + (lane_idx >> 4) + head_group * kWarpGatherColumns;
+                const uint32_t address = cute::cast_smem_ptr_to_uint(paired_slot_offsets + next_c * kBlockN + row);
+                asm volatile("ld.shared.s32 %0, [%2];\n"
+                             "ld.shared.s32 %1, [%2+128];"
+                    : "=&r"(c_plane0[0]), "=&r"(c_plane0[1]) : "r"(address) : "memory");
             }
 #endif
         };
-        if constexpr (kPrefetchK1024C) prefetch_c_slots(2);
+        if constexpr (kPrefetchK1024C || kPrefetchResidentC) prefetch_c_slots(2);
 
         #pragma unroll 1
         for (int tile = 0; tile < paired_tiles; tile += 2) {
@@ -1729,7 +1738,7 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
                 qk_panel(s_a, bank_a, exchange_a,
                     std::bool_constant<kUseQkOperandRing && !kPersistentK640SixA>{},
                     std::bool_constant<kPersistentK640SixA>{}, [] {}, [&] {
-                    if constexpr (kPrefetchNextA) {
+                    if constexpr (kPrefetchNextA && !kPrefetchResidentC) {
                         // The last pair reads its own published offsets. The next
                         // panel copy below only consumes offsets for a live pair.
                         const int safe_tile = has_next_pair ? tile + 2 : tile;
@@ -1769,7 +1778,9 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
                                 }
                             }
 #endif
-                            if constexpr (kPrefetchNextA) {
+                            if constexpr (kPrefetchResidentC) {
+                                issue_warp_panel_plane_from_slots(bank_c, tile + 2, _0{}, head_group, c_plane0);
+                            } else if constexpr (kPrefetchNextA) {
                                 issue_warp_panel_plane_from_slots(bank_c, tile + 2, _0{}, head_group, next_a_slots);
                             } else {
                                 issue_warp_panel_plane(bank_c, tile + 2, _0{}, 0);
@@ -2036,7 +2047,7 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
 
             auto v_b = bank_b == 0 ? tOsVt : (bank_b == 1 ? tOsVt_double : tOsVt_third);
             auto pv_b_tail = [&] {
-                if constexpr (kPrefetchK1024C) {
+                if constexpr (kPrefetchK1024C || kPrefetchResidentC) {
                     return [&](auto phase) {
                         if constexpr (decltype(phase)::value == 0) {
                             // K3 still has PV(B) arithmetic after this prefetch.

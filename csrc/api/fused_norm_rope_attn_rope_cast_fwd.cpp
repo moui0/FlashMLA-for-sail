@@ -192,6 +192,13 @@ void launch_fused(const Params& p) {
                 }
                 return;
             }
+            if (p.topk == 1024 && p.s_q == 48
+                && fused::core_attn::has_h64_resident_head_prefill_inputs(p)
+                && fused::core_attn::has_h64_prefill_u32_kv_byte_offsets(p)
+                && logical_sm_count() == 39) {
+                fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_h64_k1024_resident(p);
+                return;
+            }
             const bool use_resident_heads = fused::core_attn::use_h64_resident_head_prefill(p);
             if ((use_resident_heads || fused::core_attn::use_h32n64_splitd_prefill(p))
                 && logical_sm_count() == 39) {
