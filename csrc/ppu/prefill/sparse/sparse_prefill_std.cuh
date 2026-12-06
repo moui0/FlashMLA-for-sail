@@ -1591,6 +1591,23 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
             2 * Kernel_traits::kSmemPSize + 5 * kBlockM * sizeof(float) + 16);
         auto* const min_scores = reinterpret_cast<float*>(p_guard_flags + 16);
         float speculative_max_log2 = -0x1.fffffep+127f;
+        constexpr bool kFinalLaneStats = kEarlyFirstB && kSingleQuery;
+        float2* final_peer_partials = nullptr;
+        if constexpr (kFinalLaneStats) {
+            static_assert(kTiles == 10 && kBlockM == 32 && std::is_same_v<SlotOffset, int32_t>);
+            constexpr int kGroupPartials = kBlockM * 4;
+            static_assert(2 * kGroupPartials * sizeof(float2) <= (kTiles - 2) * kBlockN * sizeof(SlotOffset));
+            static_assert(Kernel_traits::kSlotCacheOffset % alignof(float4) == 0);
+            // The final pair has retired the slot cache preceding its two panels.
+            final_peer_partials = reinterpret_cast<float2*>(paired_slot_offsets) + head_group * kGroupPartials;
+        }
+        auto publish_final_peer = [&](float sum) {
+            if (n_warp == 1) {
+                const uint32_t address = cute::cast_smem_ptr_to_uint(final_peer_partials + 4 * row + (lane_idx & 3));
+                asm volatile("st.shared.v2.f32 [%0], {%1, %2};"
+                    :: "r"(address), "f"(sum), "f"(speculative_max_log2) : "memory");
+            }
+        };
         #pragma unroll 1
         for (int tile = 0; tile < paired_tiles; tile += 2) {
             auto s_a = make_tensor<float>(Shape<_4, _2>{});
@@ -1804,6 +1821,10 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
                 flash::prime_pv_v_m32<kGuardedPv>(
                     tOrVt, v_a, smem_tiled_copy_V, smem_thr_copy_V, v_a_units, warp_idx);
             }
+            if constexpr (kFinalLaneStats) {
+                // The P-ready barrier publishes N1's FP32 lane partials as well.
+                if (!has_next_pair) publish_final_peer(paired_softmax.row_sum + trial_sum);
+            }
             if constexpr (kResidentK128) {
                 // A one-pair row already has its final sum. Publish the
                 // partner N-warp partial with the P tile before PV starts.
@@ -1839,6 +1860,9 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
                     __ppu_wait_tsmcnt(0);
                     __ppu_barrier_sync(group_barrier, RoleBarriers::kRoleThreads, 0u);
                     full_update();
+                    if constexpr (kFinalLaneStats) {
+                        if (!has_next_pair) publish_final_peer(paired_softmax.row_sum);
+                    }
                     __ppu_wait_tsmcnt(0);
                     __ppu_barrier_sync(group_barrier, RoleBarriers::kRoleThreads, 0u);
                 } else {
@@ -1935,31 +1959,55 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
 #endif
         if constexpr (!kResidentK128) {
             // After the final pair, the D owners already have their lane partials.
-            SumOp<float> sum_op;
-            const float quad_sum = Allreduce<4>::run(paired_softmax.row_sum, sum_op);
+            float quad_sum = 0.0f;
+            float quad_max = -INFINITY;
+            if (!kFinalLaneStats || n_warp == 0) {
+                SumOp<float> sum_op;
+                quad_sum = Allreduce<4>::run(paired_softmax.row_sum, sum_op);
+                if constexpr (kGuardedPv) {
+                    MaxOp<float> max_op;
+                    quad_max = Allreduce<4>::run(speculative_max_log2, max_op);
+                }
+            }
             // B score exchange retired at the last P publication. The first
             // kBlockM floats can hold the final O scales, so put maxima above.
             auto* const split_n_max = reinterpret_cast<float*>(
                 head_scratch + Kernel_traits::kSecondScoreOffset + kBlockM * sizeof(float));
-            if constexpr (kGuardedPv) {
-                MaxOp<float> max_op;
-                const float quad_max = Allreduce<4>::run(speculative_max_log2, max_op);
-                if (quad_leader && qk_owns_heads) split_n_max[2 * row + n_warp] = quad_max;
-            }
-            if (qk_owns_heads) {
-                if (quad_leader) smem_row_via_warp(row, n_warp) = quad_sum;
-                __ppu_barrier_sync((kResidentHeadGroups ? max_barrier : 9) + m_warp, 128, 15u);
+            if constexpr (!kFinalLaneStats) {
+                if constexpr (kGuardedPv) {
+                    if (quad_leader && qk_owns_heads) split_n_max[2 * row + n_warp] = quad_max;
+                }
+                if (qk_owns_heads) {
+                    if (quad_leader) smem_row_via_warp(row, n_warp) = quad_sum;
+                    __ppu_barrier_sync((kResidentHeadGroups ? max_barrier : 9) + m_warp, 128, 15u);
+                }
             }
 
             auto* valid_row = reinterpret_cast<bool*>(head_scratch + Kernel_traits::kScratchOffset);
             if (qk_owns_heads && quad_leader && n_warp == 0) {
-                const float other_sum = smem_row_via_warp(row, 1);
-                const float sum = quad_sum + other_sum;
+                float other_sum;
                 float row_max = paired_softmax.row_max;
-                if constexpr (kGuardedPv) {
+                if constexpr (kFinalLaneStats) {
+                    const uint32_t address = cute::cast_smem_ptr_to_uint(final_peer_partials + 4 * row);
+                    float4 peer01, peer23;
+                    asm volatile("ld.shared.v4.f32 {%0, %1, %2, %3}, [%8];\n\t"
+                                 "ld.shared.v4.f32 {%4, %5, %6, %7}, [%8+16];"
+                        : "=f"(peer01.x), "=f"(peer01.y), "=f"(peer01.z), "=f"(peer01.w),
+                          "=f"(peer23.x), "=f"(peer23.y), "=f"(peer23.z), "=f"(peer23.w)
+                        : "r"(address) : "memory");
+                    // Match the original XOR-2 then XOR-1 lane reduction tree.
+                    other_sum = (peer01.x + peer23.x) + (peer01.z + peer23.z);
                     MaxOp<float> max_op;
-                    row_max = max_op(row_max, max_op(split_n_max[2 * row], split_n_max[2 * row + 1]));
+                    const float other_max = max_op(max_op(peer01.y, peer23.y), max_op(peer01.w, peer23.w));
+                    row_max = max_op(row_max, max_op(quad_max, other_max));
+                } else {
+                    other_sum = smem_row_via_warp(row, 1);
+                    if constexpr (kGuardedPv) {
+                        MaxOp<float> max_op;
+                        row_max = max_op(row_max, max_op(split_n_max[2 * row], split_n_max[2 * row + 1]));
+                    }
                 }
+                const float sum = quad_sum + other_sum;
                 const float normalization_max = paired_softmax.normalization_max_log2();
                 const bool empty_sum = sum == 0.f || sum != sum;
                 const int head = m_block * kBlockM + row;
