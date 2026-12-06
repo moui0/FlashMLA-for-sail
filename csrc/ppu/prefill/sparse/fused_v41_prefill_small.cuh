@@ -593,15 +593,51 @@ struct FusedSmallPrefillCore : Base {
             const int num_heads = FixedHeads == 0 ? params.h_q : FixedHeads;
             const int64_t group_offset = s_q_idx * num_heads * 512
                 + (first_group + g) * 4096 + row_in_group * 32;
-            for_each(make_seq<4>{}, [&](auto n) {
-                const int col = warp * 16 + decltype(n)::value * 128;
-                const int offset = (col / 32) * 256 + col % 32 + pair_in_atom * 2;
-                auto* dst = reinterpret_cast<uint16_t*>(p.out_fp8 + group_offset + offset);
-                dst[0] = small_prefill::fp8_pair_from_float(
-                    acc_o(i, m, n) * group_inverse, acc_o(i + 1, m, n) * group_inverse);
-                dst[4] = small_prefill::fp8_pair_from_float(
-                    acc_o(i + 4, m, n) * group_inverse, acc_o(i + 5, m, n) * group_inverse);
-            });
+            if constexpr (kSplitPvHeads && InlineRowNorm && FixedHeads == 64 && KT::kPairedTopK == 512) {
+                uint32_t packed[4];
+                for_each(make_seq<4>{}, [&](auto n) {
+                    const uint16_t low = small_prefill::fp8_pair_from_float(
+                        acc_o(i, m, n) * group_inverse, acc_o(i + 1, m, n) * group_inverse);
+                    const uint16_t high = small_prefill::fp8_pair_from_float(
+                        acc_o(i + 4, m, n) * group_inverse, acc_o(i + 5, m, n) * group_inverse);
+                    packed[decltype(n)::value] = uint32_t(low) | (uint32_t(high) << 16);
+                });
+
+                // Exchange the four lane pairs within one row. Each lane
+                // writes one contiguous 16-byte segment in its own N tile.
+                const bool bit0 = (pair_in_atom & 1) != 0;
+                const bool bit1 = (pair_in_atom & 2) != 0;
+                const uint32_t x0 = __shfl_xor_sync(0xffffffff,
+                    bit0 ? packed[0] : packed[1], 1, 4);
+                const uint32_t x1 = __shfl_xor_sync(0xffffffff,
+                    bit0 ? packed[2] : packed[3], 1, 4);
+                const uint32_t a0 = bit0 ? x0 : packed[0];
+                const uint32_t a1 = bit0 ? packed[1] : x0;
+                const uint32_t a2 = bit0 ? x1 : packed[2];
+                const uint32_t a3 = bit0 ? packed[3] : x1;
+                const uint32_t y0 = __shfl_xor_sync(0xffffffff, bit1 ? a0 : a2, 2, 4);
+                const uint32_t y1 = __shfl_xor_sync(0xffffffff, bit1 ? a1 : a3, 2, 4);
+                const uint32_t p0 = bit1 ? y0 : a0;
+                const uint32_t p1 = bit1 ? y1 : a1;
+                const uint32_t p2 = bit1 ? a2 : y0;
+                const uint32_t p3 = bit1 ? a3 : y1;
+
+                const int col = warp * 16 + pair_in_atom * 128;
+                const int offset = (col / 32) * 256 + col % 32;
+                auto* dst = reinterpret_cast<uint4*>(p.out_fp8 + group_offset + offset);
+                *dst = {(p0 & 0xffffu) | (p1 << 16), (p2 & 0xffffu) | (p3 << 16),
+                        (p0 >> 16) | (p1 & 0xffff0000u), (p2 >> 16) | (p3 & 0xffff0000u)};
+            } else {
+                for_each(make_seq<4>{}, [&](auto n) {
+                    const int col = warp * 16 + decltype(n)::value * 128;
+                    const int offset = (col / 32) * 256 + col % 32 + pair_in_atom * 2;
+                    auto* dst = reinterpret_cast<uint16_t*>(p.out_fp8 + group_offset + offset);
+                    dst[0] = small_prefill::fp8_pair_from_float(
+                        acc_o(i, m, n) * group_inverse, acc_o(i + 1, m, n) * group_inverse);
+                    dst[4] = small_prefill::fp8_pair_from_float(
+                        acc_o(i + 4, m, n) * group_inverse, acc_o(i + 5, m, n) * group_inverse);
+                });
+            }
         });
     }
 
