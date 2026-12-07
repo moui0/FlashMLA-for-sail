@@ -158,52 +158,7 @@ template<FwdMode Mode, int Heads, bool EnableNorm>
 void launch_fused(const Params& p) {
     if constexpr (Mode == FwdMode::Prefill) {
         if constexpr (Heads == 64 && !EnableNorm) {
-            const bool split_or_resident_swa = p.topk == 128 &&
-                ((p.s_q > 0 && p.s_q <= 9) || (p.s_q > 39 && p.s_q < 2 * 39 - 2));
-            if (p.topk_length && split_or_resident_swa
-                && fused::core_attn::has_h64_resident_head_prefill_inputs(p, true)
-                && logical_sm_count() == 39) {
-                fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_h64_ragged_swa(p);
-                return;
-            }
-            if (p.topk == 128 && p.topk_length && p.s_q >= 10 && p.s_q <= 19
-                && fused::core_attn::has_h64_resident_head_prefill_inputs(p, true)
-                && logical_sm_count() == 39) {
-                fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_h64_swa_h32(p);
-                return;
-            }
-            if (p.topk == 128 && p.topk_length && p.s_q >= 2 * 39 - 2 && p.s_q <= 32768
-                && fused::core_attn::has_h64_resident_head_prefill_inputs(p, true)
-                && logical_sm_count() == 39) {
-                if (p.s_q <= 2 * 39 || (p.s_q > 9 * 39 / 2 && p.s_q <= 5 * 39))
-                    fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_h64_short_resident_swa(p);
-                else if (p.s_q <= 9 * 39 / 2)
-                    fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_h64_resident_swa(p);
-                else
-                    fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_h64_long_swa(p);
-                return;
-            }
-            if (p.topk == 640 && p.topk_length
-                && fused::core_attn::has_h64_resident_head_prefill_inputs(p, true)
-                && fused::core_attn::has_h64_prefill_u32_kv_byte_offsets(p)
-                && p.s_q > logical_sm_count() / 2) {
-                // A CTA processes one query and truncates the KV loop using
-                // that row's length. The grid scales with the query count.
-                fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_h64_ragged_csa(p);
-                return;
-            }
-            if (p.topk == 128 && p.topk_length && p.s_q >= 20 && p.s_q <= 39
-                && fused::core_attn::has_h64_resident_head_prefill_inputs(p, true)
-                && logical_sm_count() == 39) {
-                fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_h64_ragged(p);
-                return;
-            }
-            if (p.topk == 128 && p.s_q > 0
-                && fused::core_attn::has_h64_resident_head_prefill_inputs(p)
-                && logical_sm_count() == 39) {
-                fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_h64_k128(p);
-                return;
-            }
+            if (fused::core_attn::try_fused_prefill_hs64_split_head_wi(p, logical_sm_count())) return;
         }
         if (p.arch == 89 && p.s_q < logical_sm_count() && p.topk == 128) {
             fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_small<EnableNorm>(p);
@@ -219,39 +174,9 @@ void launch_fused(const Params& p) {
     if constexpr (Mode == FwdMode::Prefill && Heads == 64) {
         const bool aligned_kv = (reinterpret_cast<uintptr_t>(p.kv) & 15) == 0 && p.stride_kv_s_kv % 8 == 0;
         if constexpr (!EnableNorm) {
-            if ((p.topk == 512 || p.topk == 640 || p.topk == 1024) && p.s_q > 0 && p.s_q <= 9
-                && fused::core_attn::has_h64_resident_head_prefill_inputs(p)
-                && fused::core_attn::has_h64_prefill_u32_kv_byte_offsets(p)
-                && logical_sm_count() == 39) {
-                if (p.topk == 512) {
-                    fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_h64_k512_small(p);
-                } else if (p.topk == 1024) {
-                    fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_h64_k1024_small(p);
-                } else {
-                    fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_h64_k640_small(p);
-                }
-                return;
-            }
-            if (p.topk == 1024 && p.s_q == 48
-                && fused::core_attn::has_h64_resident_head_prefill_inputs(p)
-                && fused::core_attn::has_h64_prefill_u32_kv_byte_offsets(p)
-                && logical_sm_count() == 39) {
-                fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_h64_k1024_resident(p);
-                return;
-            }
-            const bool use_resident_heads = fused::core_attn::use_h64_resident_head_prefill(p);
-            if ((use_resident_heads || fused::core_attn::use_h32n64_splitd_prefill(p))
-                && logical_sm_count() == 39) {
-                if (use_resident_heads && p.topk == 640
-                    && fused::core_attn::has_h64_prefill_u32_kv_byte_offsets(p)) {
-                    if (p.s_q >= 512) {
-                        fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_h64_k640_large(p);
-                    } else {
-                        fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_h64_k640(p);
-                    }
-                } else {
-                    fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_small<false>(p);
-                }
+            if ((fused::core_attn::use_h64_resident_head_prefill(p)
+                 || fused::core_attn::use_h32n64_splitd_prefill(p)) && logical_sm_count() == 39) {
+                fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_small<false>(p);
                 return;
             }
             if (p.arch == 80 && !p.per_token_scale && p.s_q == 1 && p.topk == 640

@@ -426,8 +426,7 @@ struct FusedSmallPrefillCore : Base {
         constexpr bool kNormalizeThenMask = [] {
             if constexpr (!InlineRowNorm) return false;
             if constexpr (kSplitPvHeads) return true;
-            if constexpr (KT::kResidentHeadGroups && KT::kPairedTopK == 128) return KT::kSingleQuery;
-            return false;
+            return KT::kOneResidentHeadGroup;
         }();
         bool all_rows_live;
         if constexpr (InlineRowNorm && kSplitPvHeads) {
@@ -1065,11 +1064,6 @@ struct FusedH64ResidentHeadGuardedPPrimePvABSixSlotsPrefillTraits : FusedH64Resi
     static_assert(kPairedTopK == 640);
 };
 
-struct FusedH64PersistentHeadPackedRangeStreamEpiloguePrefillTraits
-    : FusedH64ResidentHeadGuardedPPrimePvABSixSlotsPrefillTraits {
-    static constexpr bool kSingleQuery = false;
-};
-
 struct FusedH64ResidentHeadK1024PrefillTraits : FusedH64ResidentHeadPrefillTraits {
     static constexpr int kPairedTopK = 1024;
     static constexpr size_t kSlotMaskOffset = kSlotCacheOffset + kPairedTopK * sizeof(int32_t);
@@ -1128,29 +1122,6 @@ FusedSmallPrefillParams<Channelwise> make_small_prefill_params(
     params.fused = OutputParams<Channelwise>{p};
     params.fused.topk_length = topk_length;
     return params;
-}
-
-template<typename T>
-void launch_fused_h64_fixed_prefill(const Params& p, int grid_q) {
-    static_assert(T::kPerTokenScale && T::kSplitQD && T::kBlockM == 32);
-    constexpr size_t bytes = T::kSmallSmemBytes;
-    constexpr int threads = flash::SparsePrefillLaunchShape<T>::kThreads;
-    auto kernel = &flash::flash_sparse_prefill_fwd_kernel<T, true, false, true, false,
-                                                          typename T::PrefillParams>;
-    static std::mutex attr_mutex;
-    static std::set<int> configured_devices;
-    const int device = get_current_device();
-    {
-        std::lock_guard<std::mutex> lock(attr_mutex);
-        if (configured_devices.find(device) == configured_devices.end()) {
-            C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
-            configured_devices.insert(device);
-        }
-    }
-    kernel<<<dim3(grid_q, 1, 1), threads, bytes, p.stream>>>(
-        typename T::PrefillParams{make_small_prefill_params<true>(
-            p, 512, T::kRuntimeTopKLength ? p.topk_length : nullptr)});
-    CHECK_CUDA_KERNEL_LAUNCH();
 }
 
 } // namespace flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn

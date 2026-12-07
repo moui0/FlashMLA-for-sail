@@ -108,8 +108,8 @@ __device__ __forceinline__ void sparse_pair_mask_rows(Owned& owned, uint32_t mas
 
 template<typename Kernel_traits, bool HAVE_TOPK_LENGTH, bool Is_causal = false, bool CrossCut = true,
          bool SINGLE_KV = false, typename PrefillParams = SparsePrefillParams>
-__global__ void __launch_bounds__(SparsePrefillLaunchShape<Kernel_traits>::kThreads, 1, 1)
-flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
+__device__ __forceinline__ void flash_sparse_prefill_fwd(
+    const PrefillParams& params, char* smem_) {
     constexpr bool kFusedSmallPrefill = !std::is_same_v<PrefillParams, SparsePrefillParams>;
     if constexpr (kFusedSmallPrefill) {
         static_assert(Kernel_traits::kFusedSmallPrefill && HAVE_TOPK_LENGTH && !SINGLE_KV);
@@ -195,10 +195,6 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
     using GmemTiledCopyKNoAiu = typename KVCacheGmem::GmemTiledCopy;
     using SmemLayoutVtNoAiu = typename KVCacheGmem::SmemLayoutVtransposed;
     using SmemLayoutVtNoSwizzle = typename KVCacheGmem::SmemLayoutVtransposedNoSwizzle;
-
-    // Shared memory.
-
-    extern __shared__ char smem_[];
 
     using RoleBarriers = SparsePrefillQkPvBarriers;
     const unsigned physical_warp = cutlass::canonical_warp_idx_sync();
@@ -368,7 +364,8 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
         if constexpr (kSplitPvHeads) return Kernel_traits::kPairedTopK == 128;
         return false;
     }();
-    constexpr bool kStageSingleQuerySwaSlots = kSkipEmptySwaPanel && kSingleQuery;
+    // Two resident head groups can issue B during the Q prologue.
+    constexpr bool kStageSingleQuerySwaSlots = kSkipEmptySwaPanel && kOneResidentHeadGroup;
     const bool has_second_panel = !(kSkipEmptySwaPanel || kSplitHeadsSwa) || topk_length > kBlockN;
     const bool narrow_swa_b = kSkipEmptySwaPanel && (kSingleQuery || kTrimSwaTail)
         && has_second_panel && topk_length <= kBlockN + 16;
@@ -1472,7 +1469,7 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
         }
 
         const int group_barrier = head_group == 0 ? 13 : 15;
-        constexpr bool kEarlySwaV = kSkipEmptySwaPanel && kSingleQuery;
+        constexpr bool kEarlySwaV = kStageSingleQuerySwaSlots;
         auto qk_panel = [&](auto& owned_scores, int bank, float4* exchange,
                             auto prime_a, auto six_fragment_ring, auto before_first_mma, auto after_first_mma,
                             auto a_midpoint, auto one_n_fragment) {
@@ -2107,7 +2104,7 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
                 }, _0{});
                 // Publish B's KV and A's split-QK stores together. Previous PV(B)
                 // readers have retired before the next A can recycle their bank.
-                constexpr bool kShortSwaWait = kFixedSwaBanks || (kSkipEmptySwaPanel && kSingleQuery);
+                constexpr bool kShortSwaWait = kFixedSwaBanks || kStageSingleQuerySwaSlots;
                 if (!kShortSwaWait || (has_second_panel && !prefetch_narrow_swa_b))
                     wait_panel();
 #if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150 && ACOMPUTE_VERSION >= 10500
@@ -2259,7 +2256,7 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
                         min_scores, speculative_max_log2);
                 } else if (tile == 0) {
                     constexpr bool kLimitSwaPanelB = [] {
-                        if constexpr (kStageSingleQuerySwaSlots && kOneResidentHeadGroup)
+                        if constexpr (kStageSingleQuerySwaSlots)
                             return Kernel_traits::kLimitSwaPanelB;
                         return false;
                     }();
@@ -2486,7 +2483,7 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
                         smem_row_scale, sP, v_a_units, warp_idx, overlap_tail, true, speculative_pair, true,
                         pv_head_repeat, decltype(steps)::value);
                 };
-                if constexpr (kSkipEmptySwaPanel && kSingleQuery) {
+                if constexpr (kStageSingleQuerySwaSlots) {
                     if (topk_length <= 48) pv_a(_3{});
                     else pv_a(_4{});
                 } else {
@@ -2939,6 +2936,14 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
     } // Generic output path
     } // Query loop
     } // SM80 fused M8 target guard
+}
+
+template<typename Kernel_traits, bool HAVE_TOPK_LENGTH, bool Is_causal = false, bool CrossCut = true,
+         bool SINGLE_KV = false, typename PrefillParams = SparsePrefillParams>
+__global__ void __launch_bounds__(SparsePrefillLaunchShape<Kernel_traits>::kThreads, 1, 1)
+flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
+    extern __shared__ char smem_[];
+    flash_sparse_prefill_fwd<Kernel_traits, HAVE_TOPK_LENGTH, Is_causal, CrossCut, SINGLE_KV>(params, smem_);
 }
 
 } // namespace flash
