@@ -154,61 +154,59 @@ Params make_fused_params(
 
 int logical_sm_count();
 
-template<FwdMode Mode, int Heads, bool EnableNorm>
-void launch_fused(const Params& p) {
-    if constexpr (Mode == FwdMode::Prefill) {
-        if constexpr (Heads == 64 && !EnableNorm) {
-            if (fused::core_attn::try_fused_prefill_hs64_split_head_wi(p, logical_sm_count())) return;
-        }
-        if (p.arch == 89 && p.s_q < logical_sm_count() && p.topk == 128) {
-            fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_small<EnableNorm>(p);
-            return;
-        }
+template<bool EnableNorm>
+void dispatch_fused_prefill(const Params& p) {
+    if (p.h_q == 8) {
+        fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_small<EnableNorm>(p);
+        return;
     }
-    if constexpr (Mode == FwdMode::Prefill && Heads == 128) {
-        if (p.arch == 89) {
-            fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_h128<EnableNorm>(p);
-            return;
-        }
+    if (p.d_qk == 576) {
+        fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_hs64<false>(p);
+        return;
     }
-    if constexpr (Mode == FwdMode::Prefill && Heads == 64) {
+
+    const int sm_count = p.arch == 89 ? logical_sm_count() : 0;
+    if constexpr (!EnableNorm) {
+        if (p.h_q == 64 && sm_count > 0
+            && fused::core_attn::try_fused_prefill_hs64_split_head_wi(p, sm_count)) return;
+    }
+    if (p.s_q < sm_count && p.topk == 128) {
+        fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_small<EnableNorm>(p);
+        return;
+    }
+    if (p.h_q == 128 && p.arch == 89) {
+        fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_h128<EnableNorm>(p);
+        return;
+    }
+
+    if (p.h_q == 64) {
         const bool aligned_kv = (reinterpret_cast<uintptr_t>(p.kv) & 15) == 0 && p.stride_kv_s_kv % 8 == 0;
         if constexpr (!EnableNorm) {
-            if ((fused::core_attn::use_h64_resident_head_prefill(p)
-                 || fused::core_attn::use_h32n64_splitd_prefill(p)) && logical_sm_count() == 39) {
-                fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_small<false>(p);
-                return;
-            }
             if (p.arch == 80 && !p.per_token_scale && p.s_q == 1 && p.topk == 640
                 && p.topk_length == nullptr && aligned_kv) {
                 fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_small<false>(p);
                 return;
             }
         }
-        if (aligned_kv && (p.arch == 89 || (p.arch == 80 && !EnableNorm)) &&
-            p.topk >= 128 && p.topk % 128 == 0) {
+        if (aligned_kv && (p.arch == 89 || (p.arch == 80 && !EnableNorm))
+            && p.topk >= 128 && p.topk % 128 == 0) {
             fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_hs64<EnableNorm>(p);
             return;
         }
+        fused::core_attn::run_fused_norm_rope_attn_rope_cast_fwd_kernel<
+            FwdMode::Prefill, 64, EnableNorm, false>(p);
+        return;
     }
-    if constexpr (Mode == FwdMode::Decode) {
-        if (p.extra_fp4) {
-            fused::core_attn::run_fused_norm_rope_attn_rope_cast_fwd_kernel<Mode, Heads, EnableNorm, true>(p);
-            return;
-        }
-    }
-    fused::core_attn::run_fused_norm_rope_attn_rope_cast_fwd_kernel<Mode, Heads, EnableNorm, false>(p);
+    fused::core_attn::run_fused_norm_rope_attn_rope_cast_fwd_kernel<
+        FwdMode::Prefill, 128, EnableNorm, false>(p);
 }
 
-template<FwdMode Mode>
-void dispatch_fused(const Params& p) {
-    if (p.h_q == 64) {
-        if (p.enable_q_norm) launch_fused<Mode, 64, true>(p);
-        else launch_fused<Mode, 64, false>(p);
-    } else {
-        if (p.enable_q_norm) launch_fused<Mode, 128, true>(p);
-        else launch_fused<Mode, 128, false>(p);
-    }
+template<int Heads, bool EnableNorm>
+void launch_fused_decode_direct(const Params& p) {
+    if (p.extra_fp4)
+        fused::core_attn::run_fused_norm_rope_attn_rope_cast_fwd_kernel<FwdMode::Decode, Heads, EnableNorm, true>(p);
+    else
+        fused::core_attn::run_fused_norm_rope_attn_rope_cast_fwd_kernel<FwdMode::Decode, Heads, EnableNorm, false>(p);
 }
 
 bool is_quantized_cache(const at::Tensor& cache) {
@@ -418,7 +416,7 @@ void launch_fused_decode(const Params& p, const at::Tensor& q) {
                 ? (p.extra_topk == 0 && p.topk <= 128) || long_extra
                 : p.v41_float_kv && uniform_topk && !p.extra_fp4 && long_extra;
             if (use_wi) {
-                launch_fused<FwdMode::Decode, Heads, EnableNorm>(p);
+                launch_fused_decode_direct<Heads, EnableNorm>(p);
                 return;
             }
         }
@@ -573,14 +571,8 @@ std::vector<at::Tensor> fused_norm_rope_attn_rope_cast_fwd(
     auto lse = torch::empty_like(max_logits);
     p.max_logits = max_logits.data_ptr<float>();
     p.lse = lse.data_ptr<float>();
-    if (p.d_qk == 576 && p.h_q == 64) {
-        fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_hs64<false>(p);
-    } else if (p.h_q == 8) {
-        if (p.enable_q_norm) fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_small<true>(p);
-        else fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_small<false>(p);
-    } else {
-        dispatch_fused<FwdMode::Prefill>(p);
-    }
+    if (p.enable_q_norm) dispatch_fused_prefill<true>(p);
+    else dispatch_fused_prefill<false>(p);
     return {out, out_sf, max_logits, lse};
 }
 

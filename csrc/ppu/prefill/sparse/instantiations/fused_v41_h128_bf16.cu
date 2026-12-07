@@ -175,20 +175,17 @@ void run_fused_norm_rope_attn_rope_cast_prefill_h128(const Params& p) {
     else run_fused_norm_rope_attn_rope_cast_prefill_h128_impl<EnableNorm, false>(p);
 }
 
-template<bool Norm, bool Channelwise, OutputFormat Format = OutputFormat::FP8, bool V32 = false>
+template<bool Norm, bool Channelwise, OutputFormat Format = OutputFormat::FP8,
+         bool V32 = false, bool WideOffsets = false>
 static void launch_fused_prefill_small(const Params& p) {
     const bool split_h64 = !Norm && !Channelwise && p.arch == 80 && p.h_q == 64
         && p.s_q == 1 && p.topk == 640 && p.topk_length == nullptr;
-    const bool use_h32n64 = !V32 && !Norm && Channelwise && Format == OutputFormat::FP8
-        && use_h32n64_splitd_prefill(p);
-    const bool use_resident_heads = !V32 && !Norm && Channelwise && Format == OutputFormat::FP8
-        && use_h64_resident_head_prefill(p) && get_num_sm(get_current_device()) == 39;
     if (p.h_q == 8) {
         TORCH_CHECK(p.topk > 0 && p.topk % small_prefill::BaseTraits::kBlockN == 0,
                     "H8 fused prefill requires a positive top-k divisible by 64");
         TORCH_CHECK((reinterpret_cast<uintptr_t>(p.kv) & 15) == 0 && p.stride_kv_s_kv % 8 == 0,
                     "H8 fused prefill requires 16-byte-aligned KV rows");
-    } else if (!split_h64 && !use_h32n64 && !use_resident_heads) {
+    } else if (!split_h64 && !WideOffsets) {
         TORCH_CHECK((p.h_q == 64 || p.h_q == 128) && p.topk == 128);
     }
     TORCH_CHECK(p.enable_q_norm == Norm);
@@ -250,14 +247,15 @@ static void launch_fused_prefill_small(const Params& p) {
         }
         if constexpr (!T::kSplitHeads) {
             constexpr int launch_threads = flash::SparsePrefillLaunchShape<T>::kThreads;
-            const int grid_q = T::kResidentHeadGroups ? std::min(p.s_q, 39)
-                : p.s_q * cute::ceil_div(p.h_q, T::kBlockM);
+            const int grid_q = p.s_q * cute::ceil_div(p.h_q, T::kBlockM);
             kernel<<<dim3(grid_q, 1, 1), launch_threads, bytes, p.stream>>>(
                 typename T::PrefillParams{params});
             CHECK_CUDA_KERNEL_LAUNCH();
         }
     };
-    if constexpr (V32) {
+    if constexpr (WideOffsets) {
+        launch(static_cast<FusedH32N64SplitDPrefillTraits*>(nullptr));
+    } else if constexpr (V32) {
         if (p.s_q <= 16 && p.topk == 640 && p.topk_length == nullptr)
             launch(static_cast<FusedV32H8PrefillTraits<true, false>*>(nullptr));
         else if (p.s_q == 256 && p.topk == 640 && p.topk_length == nullptr)
@@ -265,42 +263,6 @@ static void launch_fused_prefill_small(const Params& p) {
         else
             launch(static_cast<FusedV32H8PrefillTraits<false, false>*>(nullptr));
     } else {
-        if constexpr (!Norm && Channelwise && Format == OutputFormat::FP8) {
-            if (use_resident_heads) {
-                if (p.topk == 1024)
-                    launch(static_cast<FusedH64ResidentHeadK1024PrefillTraits*>(nullptr));
-                else if (has_h64_prefill_u32_kv_byte_offsets(p))
-                    run_fused_norm_rope_attn_rope_cast_prefill_h64_k640(p);
-                else
-                    launch(static_cast<FusedH64ResidentHeadPrefillTraits*>(nullptr));
-                return;
-            }
-            if (use_h32n64) {
-                // The other fixed TopK variants require aligned inputs and narrow KV offsets.
-                if (p.topk == 512) {
-                    launch(static_cast<FusedH32N64SplitDNarrowFixedKPrefillTraits<512>*>(nullptr));
-                    return;
-                }
-                if (p.topk == 1024) {
-                    launch(static_cast<FusedH32N64SplitDNarrowFixedKPrefillTraits<1024>*>(nullptr));
-                    return;
-                }
-                // Slot offsets range between zero and the last KV row.
-                // INT32_MIN is reserved for a masked slot in the narrow cache.
-                if (p.stride_kv_s_kv == params.stride_kv_s_kv
-                    && has_h32n64_narrow_kv_offsets(p)) {
-                    // The bases and every per-query BF16/int32 row must support 16-byte copies.
-                    if (has_h32n64_aligned_inputs(p)) {
-                        launch(static_cast<FusedH32N64SplitDNarrowOffsetPrefillTraits*>(nullptr));
-                    } else {
-                        launch(static_cast<FusedH32N64SplitDNarrowOffsetUnalignedPrefillTraits*>(nullptr));
-                    }
-                } else {
-                    launch(static_cast<FusedH32N64SplitDPrefillTraits*>(nullptr));
-                }
-                return;
-            }
-        }
         if constexpr (!Norm && !Channelwise) {
             if (split_h64) {
                 launch(static_cast<FusedSmallPrefillTraits<Norm, true, true, true, Channelwise, Format>*>(nullptr));
@@ -316,6 +278,10 @@ static void launch_fused_prefill_small(const Params& p) {
         else
             launch(static_cast<FusedSmallPrefillTraits<Norm, false, false, false, Channelwise, Format>*>(nullptr));
     }
+}
+
+void run_fused_prefill_hs64_wide_offsets(const Params& p) {
+    launch_fused_prefill_small<false, true, OutputFormat::FP8, false, true>(p);
 }
 
 template<bool Norm>

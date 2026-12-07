@@ -108,8 +108,13 @@ __device__ __forceinline__ void sparse_pair_mask_rows(Owned& owned, uint32_t mas
 
 template<typename Kernel_traits, bool HAVE_TOPK_LENGTH, bool Is_causal = false, bool CrossCut = true,
          bool SINGLE_KV = false, typename PrefillParams = SparsePrefillParams>
+#ifdef FLASHMLA_SPLIT_HEAD_WI_DEVICE_BODY
 __device__ __forceinline__ void flash_sparse_prefill_fwd(
     const PrefillParams& params, char* smem_) {
+#else
+__global__ void __launch_bounds__(SparsePrefillLaunchShape<Kernel_traits>::kThreads, 1, 1)
+flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
+#endif
     constexpr bool kFusedSmallPrefill = !std::is_same_v<PrefillParams, SparsePrefillParams>;
     if constexpr (kFusedSmallPrefill) {
         static_assert(Kernel_traits::kFusedSmallPrefill && HAVE_TOPK_LENGTH && !SINGLE_KV);
@@ -195,6 +200,10 @@ __device__ __forceinline__ void flash_sparse_prefill_fwd(
     using GmemTiledCopyKNoAiu = typename KVCacheGmem::GmemTiledCopy;
     using SmemLayoutVtNoAiu = typename KVCacheGmem::SmemLayoutVtransposed;
     using SmemLayoutVtNoSwizzle = typename KVCacheGmem::SmemLayoutVtransposedNoSwizzle;
+
+#ifndef FLASHMLA_SPLIT_HEAD_WI_DEVICE_BODY
+    extern __shared__ char smem_[];
+#endif
 
     using RoleBarriers = SparsePrefillQkPvBarriers;
     const unsigned physical_warp = cutlass::canonical_warp_idx_sync();
@@ -2938,16 +2947,9 @@ __device__ __forceinline__ void flash_sparse_prefill_fwd(
     } // SM80 fused M8 target guard
 }
 
-template<typename Kernel_traits, bool HAVE_TOPK_LENGTH, bool Is_causal = false, bool CrossCut = true,
-         bool SINGLE_KV = false, typename PrefillParams = SparsePrefillParams>
-__global__ void __launch_bounds__(SparsePrefillLaunchShape<Kernel_traits>::kThreads, 1, 1)
-flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
-    extern __shared__ char smem_[];
-    flash_sparse_prefill_fwd<Kernel_traits, HAVE_TOPK_LENGTH, Is_causal, CrossCut, SINGLE_KV>(params, smem_);
-}
-
 } // namespace flash
 
+#ifndef FLASHMLA_SPLIT_HEAD_WI_DEVICE_BODY
 #ifdef __HGGCCC__
 #include <hggc_ad.h>
 #endif
@@ -2978,3 +2980,4 @@ void run_flash_sparse_prefill_fwd(SparsePrefillParams &params) {
 #endif
     CHECK_CUDA_KERNEL_LAUNCH();
 }
+#endif
