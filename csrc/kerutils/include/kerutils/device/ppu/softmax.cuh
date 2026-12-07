@@ -550,11 +550,12 @@ struct M32PairedSoftmax {
         return fmaf(min_score, scale, -reference) < -124.f;
     }
 
-    template<bool ContiguousN, bool ProbePackedRange = false, bool ParallelPanels = false, typename Scores, typename P, typename PublishFirstP>
+    template<bool ContiguousN, bool ProbePackedRange = false, bool ParallelPanels = false,
+             bool LimitPanelB = false, typename Scores, typename P, typename PublishFirstP>
     __forceinline__ __device__ float pack_probabilities(
         const Scores& scores_a, const Scores& scores_b, P& p_a, P& p_b, float max_scaled,
         float scale, int warp_idx, int lane_idx, PublishFirstP publish_first_p,
-        uint32_t* packed_exponent_bound = nullptr) {
+        uint32_t* packed_exponent_bound = nullptr, int panel_b_columns = 64) {
         const int m_warp = warp_idx & 1;
         const int n_warp = (warp_idx & 3) >> 1;
         const int d_group = warp_idx >> 2;
@@ -564,11 +565,11 @@ struct M32PairedSoftmax {
         constexpr int kWarpColumns = ContiguousN ? 32 : 16;
         constexpr int kRepeatColumns = ContiguousN ? 16 : 32;
         const int col_swizzled = (kWarpColumns * n_warp + 2 * (lane_idx & 3)) ^ ((row & 7) * 8);
-        auto write_panel = [&](const Scores& scores, P& p, float& sum) {
+        auto write_panel = [&](const Scores& scores, P& p, float& sum, auto repeats) {
             uint32_t exponent_bound = 0xffffffffu;
             auto* dst = reinterpret_cast<uint32_t*>(cute::raw_pointer_cast(p.data())) + row * 32;
             #pragma unroll
-            for (int n = 0; n < 2; ++n) {
+            for (int n = 0; n < decltype(repeats)::value; ++n) {
                 #pragma unroll
                 for (int pair = 0; pair < 2; ++pair) {
                     const int v = pair * 2;
@@ -607,23 +608,36 @@ struct M32PairedSoftmax {
             }
             return exponent_bound;
         };
-        const uint32_t bound_a = write_panel(scores_a, p_a, panel_sum);
+        const uint32_t bound_a = write_panel(scores_a, p_a, panel_sum, _2{});
         publish_first_p();
 #if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150 && ACOMPUTE_VERSION >= 10500
         if constexpr (ProbePackedRange && !ParallelPanels) __ppu_sched_bound();
 #endif
-        const uint32_t bound_b = write_panel(scores_b, p_b, ParallelPanels ? other_sum : panel_sum);
-        if constexpr (ProbePackedRange) *packed_exponent_bound = bound_a & bound_b;
+        if constexpr (LimitPanelB) {
+            static_assert(ContiguousN && !GuardedPv && !ProbePackedRange && !ParallelPanels);
+            // PV reads only K16 from a narrow B panel. The padded scores
+            // would add zero to the already nonnegative first-panel sum.
+            if (panel_b_columns == 16) {
+                if (n_warp == 0) write_panel(scores_b, p_b, panel_sum, _1{});
+            } else if (panel_b_columns == 64) {
+                write_panel(scores_b, p_b, panel_sum, _2{});
+            }
+        } else {
+            const uint32_t bound_b = write_panel(scores_b, p_b, ParallelPanels ? other_sum : panel_sum, _2{});
+            if constexpr (ProbePackedRange) *packed_exponent_bound = bound_a & bound_b;
+        }
         return ParallelPanels ? panel_sum + other_sum : panel_sum;
     }
 
-    template<bool IsFirst, bool ContiguousN, typename Scores, typename WarpRows, typename RowScale,
+    template<bool IsFirst, bool ContiguousN, bool LimitPanelB = false,
+             typename Scores, typename WarpRows, typename RowScale,
              typename P, typename PublishFirstP>
     __forceinline__ __device__ void update(
         const Scores& scores_a, const Scores& scores_b, WarpRows& smem_row_via_warp,
         RowScale& smem_row_scale, P& p_a, P& p_b, float scale, int warp_idx, int lane_idx,
         PublishFirstP publish_first_p, int max_barrier = 1,
-        float* min_scores = nullptr, float previous_local_max_log2 = -0x1.fffffep+127f) {
+        float* min_scores = nullptr, float previous_local_max_log2 = -0x1.fffffep+127f,
+        int panel_b_columns = 64) {
         CUTE_STATIC_ASSERT_V(size<0>(scores_a) == _4{});
         CUTE_STATIC_ASSERT_V(size<1>(scores_a) == _2{});
         using PAtom = decltype(composition(Swizzle<3, 3, 3>{},
@@ -691,8 +705,9 @@ struct M32PairedSoftmax {
                 smem_row_scale(scale_row) = correction;
             }
         }
-        const float panel_sum = pack_probabilities<ContiguousN>(
-            scores_a, scores_b, p_a, p_b, max_scaled, scale, warp_idx, lane_idx, publish_first_p);
+        const float panel_sum = pack_probabilities<ContiguousN, false, false, LimitPanelB>(
+            scores_a, scores_b, p_a, p_b, max_scaled, scale, warp_idx, lane_idx, publish_first_p,
+            nullptr, panel_b_columns);
         if constexpr (GuardedPv) row_sum = fmaf(row_sum, correction, panel_sum);
     }
 };

@@ -139,7 +139,9 @@ struct FusedSmallPrefillCore : Base {
     static constexpr bool kSplitQD = SplitQD;
     static constexpr bool kSplitPvHeads = false;
     static constexpr bool kResidentHeadGroups = false;
+    static constexpr bool kOneResidentHeadGroup = false;
     static constexpr bool kNarrowSlotOffsets = false;
+    static constexpr bool kRuntimeTopKLength = false;
     static constexpr bool kAssumeAlignedInputs = false;
     static constexpr bool kPublishFusedOutputValidity = DirectV32 && ACOMPUTE_VERSION >= 10500;
     static constexpr size_t kKVBankBytes = Base::kSmemKVSize / 2;
@@ -392,7 +394,7 @@ struct FusedSmallPrefillCore : Base {
     static __forceinline__ __device__ void store_splitd_register_output(
         const PrefillParams& params, AccO& acc_o, char* smem, int tidx, int m_block,
         int64_t s_q_idx, bool use_staged_rope = false, int pv_head_repeat = 0,
-        AfterAmax after_amax = nullptr) {
+        AfterAmax after_amax = nullptr, const float* staged_rope = nullptr) {
         using namespace cute;
         const auto& p = params.fused;
         constexpr auto format = Format;
@@ -421,7 +423,12 @@ struct FusedSmallPrefillCore : Base {
         const int lane = tidx % 32;
         const int row_in_group = lane / 4;
         float norm[kGroups]{};
-        constexpr bool kH16SingleOutput = InlineRowNorm && kSplitPvHeads;
+        constexpr bool kNormalizeThenMask = [] {
+            if constexpr (!InlineRowNorm) return false;
+            if constexpr (kSplitPvHeads) return true;
+            if constexpr (KT::kResidentHeadGroups && KT::kPairedTopK == 128) return KT::kSingleQuery;
+            return false;
+        }();
         bool all_rows_live;
         if constexpr (InlineRowNorm && kSplitPvHeads) {
             static_assert(kGroups == 2 && KT::kFinalOScaleOffset % alignof(float4) == 0);
@@ -436,11 +443,13 @@ struct FusedSmallPrefillCore : Base {
             asm volatile("ld.shared.v4.f32 {%0, %1, %2, %3}, [%4];"
                 : "=f"(norm[0]), "=f"(norm[1]), "=f"(norm[2]), "=f"(norm[3])
                 : "r"(address) : "memory");
-            const bool quad_live = __float_as_uint(norm[0]) != 0xbf800000u
-                && __float_as_uint(norm[1]) != 0xbf800000u
-                && __float_as_uint(norm[2]) != 0xbf800000u
-                && __float_as_uint(norm[3]) != 0xbf800000u;
-            all_rows_live = __all_sync(0xffffffffu, quad_live);
+            if constexpr (!kNormalizeThenMask) {
+                const bool quad_live = __float_as_uint(norm[0]) != 0xbf800000u
+                    && __float_as_uint(norm[1]) != 0xbf800000u
+                    && __float_as_uint(norm[2]) != 0xbf800000u
+                    && __float_as_uint(norm[3]) != 0xbf800000u;
+                all_rows_live = __all_sync(0xffffffffu, quad_live);
+            }
         } else if constexpr (kSplitPvHeads) {
             all_rows_live = __all_sync(0xffffffffu, lane >= 16 || valid[first_row + lane]);
             const auto* scales = reinterpret_cast<const float*>(smem + KT::kFinalOScaleOffset);
@@ -455,7 +464,8 @@ struct FusedSmallPrefillCore : Base {
         if (has_rope) {
             const int pair = (warp - 4) * 8 + pair_in_atom;
             if (use_staged_rope) {
-                const auto* rope = reinterpret_cast<const float*>(smem + KT::kStagedRoPEOffset);
+                const auto* rope = staged_rope ? staged_rope
+                    : reinterpret_cast<const float*>(smem + KT::kStagedRoPEOffset);
                 cos_pair = {rope[pair], rope[pair + 4]};
                 neg_sin_pair = {-rope[32 + pair], -rope[36 + pair]};
             } else {
@@ -485,7 +495,7 @@ struct FusedSmallPrefillCore : Base {
                 float amax_low0 = 1e-4f, amax_low1 = 0.0f;
                 float amax_high0 = 0.0f, amax_high1 = 0.0f;
                 for_each(make_seq<4>{}, [&](auto n) {
-                    const bool compute = kH16SingleOutput || live;
+                    const bool compute = kNormalizeThenMask || live;
                     float2 low = compute ? float2{acc_o(i, m, n), acc_o(i + 1, m, n)}
                                          : float2{0.0f, 0.0f};
                     float2 high = compute ? float2{acc_o(i + 4, m, n), acc_o(i + 5, m, n)}
@@ -502,7 +512,7 @@ struct FusedSmallPrefillCore : Base {
                             high = small_prefill::apply_rope(high, cos_pair.y, neg_sin_pair.y);
                         }
                     }
-                    if constexpr (kH16SingleOutput) {
+                    if constexpr (kNormalizeThenMask) {
                         // A masked accumulator may be NaN. Select positive zero
                         // before either the scale reduction or FP8 conversion.
                         low = live ? low : float2{0.0f, 0.0f};
@@ -526,7 +536,7 @@ struct FusedSmallPrefillCore : Base {
                 }
             });
         };
-        if constexpr (kH16SingleOutput) {
+        if constexpr (kNormalizeThenMask) {
             prepare_output(_0{});
         } else if (all_rows_live) {
             prepare_output(_1{});
@@ -593,7 +603,8 @@ struct FusedSmallPrefillCore : Base {
             const int num_heads = FixedHeads == 0 ? params.h_q : FixedHeads;
             const int64_t group_offset = s_q_idx * num_heads * 512
                 + (first_group + g) * 4096 + row_in_group * 32;
-            if constexpr (kSplitPvHeads && InlineRowNorm && FixedHeads == 64 && KT::kPairedTopK == 512) {
+            if constexpr (kSplitPvHeads && InlineRowNorm && FixedHeads == 64
+                          && (KT::kPairedTopK == 128 || KT::kPairedTopK == 512)) {
                 uint32_t packed[4];
                 for_each(make_seq<4>{}, [&](auto n) {
                     const uint16_t low = small_prefill::fp8_pair_from_float(
@@ -1006,6 +1017,46 @@ struct FusedH64ResidentHeadPrefillTraits : FusedH32N64SplitDNarrowOffsetPrefillT
     static_assert(kSmallSmemBytes <= 256 * 1024);
 };
 
+struct FusedH64ResidentHeadK128PrefillTraits : FusedH64ResidentHeadPrefillTraits {
+    static constexpr int kPairedTopK = 128;
+    static constexpr int kPersistentCtas = 39;
+    static constexpr bool kFixedSwaBanks = false;
+    static constexpr bool kTrimSwaTail = false;
+#if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150 && ACOMPUTE_VERSION >= 10500
+    template<typename Operand>
+    static __forceinline__ __device__ void rotate_splitd_q_operand(
+        Operand& operand, const float* rope, int pair) {
+        using Element = cutlass::bfloat16_t;
+        using Atom = PPU0015_16x16x16_F32BF16BF16F32_TN;
+        using ALayout = typename MMA_Traits<Atom>::ALayout;
+        using ExpectedLayout = Layout<Shape<Shape<_4, _8>, Shape<_2, _2, _2>>,
+            Stride<Stride<_32, _1>, Stride<_16, _8, _128>>>;
+        static_assert(std::is_same_v<ALayout, ExpectedLayout>);
+        // The pinned CUTE traits use half_t register storage for
+        // this BF16 instruction. Reinterpret the same 16-bit slots.
+        auto bf16_operand = cute::recast<Element>(operand);
+        CUTE_STATIC_ASSERT_V(size(bf16_operand) == _8{});
+        const float cosine = rope[pair];
+        const float sine = rope[32 + pair];
+        // The second D8 is in words 2 and 3, one adjacent RoPE pair
+        // at each of the two M rows carried by this lane.
+        for_each(make_seq<2>{}, [&](auto row) {
+            constexpr int v = 4 + 2 * decltype(row)::value;
+            const float2 rotated = small_prefill::apply_rope(
+                float2{float(bf16_operand(Int<v>{})), float(bf16_operand(Int<v + 1>{}))}, cosine, sine);
+            auto words = cute::recast<uint32_t>(operand);
+            uint32_t packed;
+            asm("cvt.rn.bf16x2.f32 %0, %2, %1;"
+                : "=r"(packed) : "f"(rotated.x), "f"(rotated.y));
+            words(Int<v / 2>{}) = packed;
+        });
+    }
+#endif
+    static constexpr size_t kSlotMaskOffset = kSlotCacheOffset + kPairedTopK * sizeof(int32_t);
+    static constexpr size_t kSmallSmemBytes = kSlotMaskOffset + kPairedTopK / 32 * sizeof(uint32_t);
+    static_assert(kSmallSmemBytes <= 256 * 1024);
+};
+
 struct FusedH64ResidentHeadGuardedPPrimePvABSixSlotsPrefillTraits : FusedH64ResidentHeadPrefillTraits {
     static constexpr bool kGuardedPv = true;
     static constexpr bool kSingleQuery = true;
@@ -1028,10 +1079,10 @@ struct FusedH64ResidentHeadK1024PrefillTraits : FusedH64ResidentHeadPrefillTrait
 
 template<int TopK>
 struct FusedH32N64SplitDNarrowFixedKPrefillTraits : FusedH32N64SplitDNarrowOffsetPrefillTraits {
-    static_assert(TopK == 512 || TopK == 1024);
+    static_assert(TopK == 128 || TopK == 512 || TopK == 1024);
     static constexpr int kPairedTopK = TopK;
     // Keep the validated K512 layout. K1024 needs the narrow allocation to fit in TSM.
-    static constexpr size_t kSlotBytes = TopK == 1024 ? sizeof(int32_t) : sizeof(int64_t);
+    static constexpr size_t kSlotBytes = TopK == 512 ? sizeof(int64_t) : sizeof(int32_t);
     static constexpr size_t kSlotMaskOffset = kSlotCacheOffset + kPairedTopK * kSlotBytes;
     static constexpr size_t kSlotMaskEnd = kSlotMaskOffset + kPairedTopK / 32 * sizeof(uint32_t);
     static constexpr size_t kSecondScoreOffset = (kSlotMaskEnd + 15) / 16 * 16;
@@ -1097,7 +1148,8 @@ void launch_fused_h64_fixed_prefill(const Params& p, int grid_q) {
         }
     }
     kernel<<<dim3(grid_q, 1, 1), threads, bytes, p.stream>>>(
-        make_small_prefill_params<true>(p, 512, nullptr));
+        typename T::PrefillParams{make_small_prefill_params<true>(
+            p, 512, T::kRuntimeTopKLength ? p.topk_length : nullptr)});
     CHECK_CUDA_KERNEL_LAUNCH();
 }
 

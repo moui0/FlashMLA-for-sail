@@ -193,11 +193,11 @@ __forceinline__ __device__ void load_pv_v_m32_fragment(
 }
 
 #if defined(USE_PPU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150 && ACOMPUTE_VERSION >= 10500
-template<int Fragment, typename TensorDst>
+template<int Fragment, int Slot = Fragment % 6, typename TensorDst>
 __forceinline__ __device__ void load_pv_v_m32_ring_slot(TensorDst& dst, uint32_t v_warp_units) {
     static_assert(Fragment >= 0 && Fragment < 16);
-    constexpr int slot = Fragment % 6;
-    auto frag = dst(_, Int<slot % 4>{}, Int<slot / 4>{});
+    static_assert(Slot >= 0 && Slot < 6);
+    auto frag = dst(_, Int<Slot % 4>{}, Int<Slot / 4>{});
     CUTE_STATIC_ASSERT_V(size(frag) == _8{});
     const uint32_t address = v_warp_units + 1024u * (Fragment % 4) + 256u * (Fragment / 4);
     cute::PPU0015_TSM_LD_SWZL_IMPL<cutlass::bfloat16_t, true>()(
@@ -269,7 +269,7 @@ __forceinline__ __device__ void gemm_pv_rescale_m32(
     ThrCopyA smem_thr_copy_A, ThrCopyB smem_thr_copy_B, RowScale const& smem_row_scale,
     PPanel const& p_panel, uint32_t v_bank_units, int pv_warp, TailHook overlap_tail = nullptr,
     bool allow_identity_skip = true, bool first_p_primed = false, bool need_rescale = true,
-    int pv_head_repeat = 0) {
+    int pv_head_repeat = 0, int valid_k_steps = 4) {
     constexpr int kRepeats = decltype(size<1>(acc))::value;
     static_assert(kRepeats == 1 || kRepeats == 2);
     using NativeCLayout = Layout<Shape<Shape<_4, _8>, Shape<_2, _2, _2>>,
@@ -336,15 +336,18 @@ __forceinline__ __device__ void gemm_pv_rescale_m32(
 
     for_each(make_seq<4>{}, [&](auto k) {
         constexpr int next = decltype(k)::value + 1;
+        if (next > valid_k_steps) return;
         constexpr bool rescale_step = Rescale && !SkipIdentityWarp && next == 1;
-        constexpr bool overlap_step = next == 4 && !std::is_same_v<TailHook, decltype(nullptr)>;
+        constexpr bool has_tail_hook = !std::is_same_v<TailHook, decltype(nullptr)>;
         if constexpr (next < 4) {
-            load_p(Int<next>{});
+            if (next < valid_k_steps) load_p(Int<next>{});
         }
-        if constexpr (next < 4 || overlap_step || SixVSlots) {
+        if constexpr (next < 4 || has_tail_hook || SixVSlots) {
             for_each(make_seq<kRepeats>{}, [&](auto m) {
                 // At the second tail hook, the first repeat has consumed every final V fragment.
-                if constexpr (overlap_step) overlap_tail(m);
+                if constexpr (has_tail_hook) {
+                    if (next == valid_k_steps) overlap_tail(m);
+                }
                 // Each M16 repeat has two rows per lane with separate scales.
                 const int row = scale_lane + (kRepeats == 1 ? pv_head_repeat : int(m)) * 16;
                 const float scale0 = rescale_step ? smem_row_scale(row) : 1.f;
@@ -376,20 +379,23 @@ __forceinline__ __device__ void gemm_pv_rescale_m32(
                         if constexpr (decltype(m)::value == kRepeats - 1 && fragment + 6 < 16) {
                             // Both M repeats have read f. Refill only its now
                             // free slot with the next fragment six positions ahead.
-                            __ppu_sched_bound();
-                            load_pv_v_m32_ring_slot<fragment + 6>(copy_b, v_warp_units);
+                            if (fragment + 6 < 4 * valid_k_steps) {
+                                __ppu_sched_bound();
+                                load_pv_v_m32_ring_slot<fragment + 6>(copy_b, v_warp_units);
+                            }
                         }
 #endif
                     } else if constexpr (next < 4 && decltype(m)::value == 0) {
                         // The second repeat still consumes the original V.
-                        load_pv_v_m32_fragment(smem_tiled_copy_B, tCsB, copy_b,
-                                              v_warp_units, n, Int<next>{});
+                        if (next < valid_k_steps)
+                            load_pv_v_m32_fragment(smem_tiled_copy_B, tCsB, copy_b,
+                                                  v_warp_units, n, Int<next>{});
                     }
                 });
             });
             if constexpr (!std::is_same_v<TailHook, decltype(nullptr)> && kRepeats == 1) {
                 // Keep the bank retirement after the single M16 repeat.
-                if constexpr (next == 4) overlap_tail(_1{});
+                if (next == valid_k_steps) overlap_tail(_1{});
             }
         } else {
             cute::gemm(tiled_mma, tCrA(_, _, k), tCrB(_, _, k), acc);

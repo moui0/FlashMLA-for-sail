@@ -158,6 +158,46 @@ template<FwdMode Mode, int Heads, bool EnableNorm>
 void launch_fused(const Params& p) {
     if constexpr (Mode == FwdMode::Prefill) {
         if constexpr (Heads == 64 && !EnableNorm) {
+            const bool split_or_resident_swa = p.topk == 128 &&
+                ((p.s_q > 0 && p.s_q <= 9) || (p.s_q > 39 && p.s_q < 2 * 39 - 2));
+            if (p.topk_length && split_or_resident_swa
+                && fused::core_attn::has_h64_resident_head_prefill_inputs(p, true)
+                && logical_sm_count() == 39) {
+                fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_h64_ragged_swa(p);
+                return;
+            }
+            if (p.topk == 128 && p.topk_length && p.s_q >= 10 && p.s_q <= 19
+                && fused::core_attn::has_h64_resident_head_prefill_inputs(p, true)
+                && logical_sm_count() == 39) {
+                fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_h64_swa_h32(p);
+                return;
+            }
+            if (p.topk == 128 && p.topk_length && p.s_q >= 2 * 39 - 2 && p.s_q <= 32768
+                && fused::core_attn::has_h64_resident_head_prefill_inputs(p, true)
+                && logical_sm_count() == 39) {
+                if (p.s_q <= 2 * 39 || (p.s_q > 9 * 39 / 2 && p.s_q <= 5 * 39))
+                    fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_h64_short_resident_swa(p);
+                else if (p.s_q <= 9 * 39 / 2)
+                    fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_h64_resident_swa(p);
+                else
+                    fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_h64_long_swa(p);
+                return;
+            }
+            if (p.topk == 640 && p.topk_length
+                && fused::core_attn::has_h64_resident_head_prefill_inputs(p, true)
+                && fused::core_attn::has_h64_prefill_u32_kv_byte_offsets(p)
+                && p.s_q > logical_sm_count() / 2) {
+                // A CTA processes one query and truncates the KV loop using
+                // that row's length. The grid scales with the query count.
+                fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_h64_ragged_csa(p);
+                return;
+            }
+            if (p.topk == 128 && p.topk_length && p.s_q >= 20 && p.s_q <= 39
+                && fused::core_attn::has_h64_resident_head_prefill_inputs(p, true)
+                && logical_sm_count() == 39) {
+                fused::core_attn::run_fused_norm_rope_attn_rope_cast_prefill_h64_ragged(p);
+                return;
+            }
             if (p.topk == 128 && p.s_q > 0
                 && fused::core_attn::has_h64_resident_head_prefill_inputs(p)
                 && logical_sm_count() == 39) {

@@ -73,12 +73,12 @@ inline bool has_h32n64_supported_softmax_scale(const Params& p) {
         && p.sm_scale_log2 <= std::numeric_limits<float>::max();
 }
 
-inline bool has_h64_resident_head_prefill_inputs(const Params& p) {
+inline bool has_h64_resident_head_prefill_inputs(const Params& p, bool allow_topk_length = false) {
     constexpr int max_stride = std::numeric_limits<int>::max();
     return p.arch == 89 && p.d_qk == 512 && p.h_q == 64
         && !p.enable_q_norm && p.per_token_scale && p.output_format == OutputFormat::FP8
         && has_h32n64_supported_softmax_scale(p)
-        && p.topk_length == nullptr && p.s_kv > 0
+        && (allow_topk_length || p.topk_length == nullptr) && p.s_kv > 0
         && has_h32n64_aligned_inputs(p) && (reinterpret_cast<uintptr_t>(p.kv) & 15) == 0
         && p.stride_q_s_q >= 64 * 512 && p.stride_q_s_q <= max_stride
         && p.stride_kv_s_kv >= 512 && p.stride_kv_s_kv <= max_stride && p.stride_kv_s_kv % 8 == 0
@@ -138,6 +138,13 @@ template<bool Norm>
 void run_fused_norm_rope_attn_rope_cast_prefill_small(const Params& params);
 
 void run_fused_norm_rope_attn_rope_cast_prefill_h64_k128(const Params& params);
+void run_fused_norm_rope_attn_rope_cast_prefill_h64_ragged(const Params& p);
+void run_fused_norm_rope_attn_rope_cast_prefill_h64_ragged_csa(const Params& p);
+void run_fused_norm_rope_attn_rope_cast_prefill_h64_ragged_swa(const Params& p);
+void run_fused_norm_rope_attn_rope_cast_prefill_h64_swa_h32(const Params& p);
+void run_fused_norm_rope_attn_rope_cast_prefill_h64_resident_swa(const Params& p);
+void run_fused_norm_rope_attn_rope_cast_prefill_h64_short_resident_swa(const Params& p);
+void run_fused_norm_rope_attn_rope_cast_prefill_h64_long_swa(const Params& p);
 void run_fused_norm_rope_attn_rope_cast_prefill_h64_k640(const Params& params);
 void run_fused_norm_rope_attn_rope_cast_prefill_h64_k640_large(const Params& params);
 void run_fused_norm_rope_attn_rope_cast_prefill_h64_k512_small(const Params& params);
